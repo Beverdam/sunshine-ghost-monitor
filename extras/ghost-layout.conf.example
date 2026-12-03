@@ -1,0 +1,21 @@
+# Settings for ghost-layout. Copy to:
+#   ~/.config/sunshine-ghost-monitor/ghost-layout.conf
+# Connector names: ./setup_virtual_display.sh --diagnose, or kscreen-doctor -o
+
+# Your real monitor (required).
+REAL=DP-2
+
+# The virtual display. Empty: the connector from video=<port>:e in /proc/cmdline,
+# which is what setup_virtual_display.sh installs.
+VIRTUAL=
+
+# Mode and scale of the virtual display when it is a separate screen. mirror-off
+# and check/watch put these back. Empty: leave them alone (mirror-on then
+# ignores a MODE argument, because nothing could restore it).
+VIRTUAL_MODE=3840x2160@60
+VIRTUAL_SCALE=1.25
+
+# Scale of the real monitor, kept by check/watch. Empty: leave it alone.
+# Keep it equal to VIRTUAL_SCALE; see "Use the same scale on both screens"
+# in the README.
+REAL_SCALE=1.25

@@ -26,6 +26,8 @@ It does not download a generic EDID. Cloning your real display is safer because 
 
 The script is not tied to any monitor brand. It should work with any monitor that exposes a readable EDID through `/sys/class/drm`.
 
+On KDE Plasma, [`extras/ghost-layout`](extras/ghost-layout) can mirror your real monitor onto the virtual display during a Sunshine session and keep the screen layout right after hotplugs; see [Streaming While The Real Monitor Is On](#streaming-while-the-real-monitor-is-on-kde-plasma).
+
 ## Requirements
 
 - CachyOS or another Arch-based system using `mkinitcpio` (not `dracut` — the script does not support it; check with `pacman -Qi mkinitcpio dracut 2>/dev/null | grep -E '^Name'`)
@@ -347,6 +349,87 @@ If the helper does not find display lines, start or restart Sunshine and run it 
 ```bash
 grep -E "Monitor [0-9]+ is|Mapped '" ~/.config/sunshine/sunshine.log | tail
 ```
+
+## Streaming While The Real Monitor Is On (KDE Plasma)
+
+The forced display is a second screen next to your real monitor. Everything opens on the primary screen, your real monitor, so while that monitor is on, Sunshine streams an empty desktop. This section covers an optional helper for KDE Plasma on Wayland, [`extras/ghost-layout`](extras/ghost-layout), and a few things that are good to know when you stream from a desktop you also use in person.
+
+Tested on CachyOS with Plasma 6.8 (Wayland), `amdgpu`, Sunshine 2026.1127, Moonlight on Apple TV and Steam Link.
+
+### Mirror the real monitor during a session
+
+`ghost-layout mirror-on` makes the virtual display mirror the real monitor; `ghost-layout mirror-off` makes it a separate screen again. Run them as a Sunshine prep command. Nothing moves: the desktop, Steam, Big Picture and games stay on the real monitor, and Sunshine, Steam Link and the monitor itself all show the same picture. While mirroring, KWin treats the two outputs as one screen.
+
+Two things make mirroring a better fit than making the virtual display primary for the session:
+
+- **Disconnecting is not quitting.** If a client disconnects without *Quit*, the app keeps running in Sunshine and the prep command's `undo` only runs when you start another app or restart Sunshine, possibly hours later. Whatever `do` sets up has to be harmless when it stays. A mirror is; a swapped primary screen leaves an empty desktop on the real monitor.
+- **Steam opens Big Picture on "SDL display 0"**, the screen that was primary when Steam started. Changing the primary screen during a session does not move it.
+
+Install:
+
+```bash
+install -Dm755 extras/ghost-layout ~/.local/bin/ghost-layout
+install -Dm644 extras/ghost-layout.conf.example ~/.config/sunshine-ghost-monitor/ghost-layout.conf
+```
+
+Set `REAL` in that file to your real monitor's connector; `VIRTUAL` defaults to the connector this script forces on. Check the settings without changing anything:
+
+```bash
+ghost-layout --dry-run check
+ghost-layout --dry-run mirror-on
+```
+
+Then add the prep command to each Sunshine app (Web UI: *Applications → Edit → Command Preparations*, or `~/.config/sunshine/apps.json`). Use full paths:
+
+```json
+"prep-cmd": [
+  {
+    "do": "/home/you/.local/bin/ghost-layout mirror-on",
+    "undo": "/home/you/.local/bin/ghost-layout mirror-off"
+  }
+]
+```
+
+For a low-resolution app, pass a mode and scale: `ghost-layout mirror-on 1920x1080@60 1`. The real monitor keeps its own mode. `mirror-off` restores `VIRTUAL_MODE` and `VIRTUAL_SCALE` from the settings file.
+
+With the real monitor off, the virtual display is the only screen and there is nothing to mirror; `mirror-on` then leaves it alone. Both commands always exit 0, because a failing prep command stops Sunshine from starting the app. They log to `journalctl --user -t ghost-layout`.
+
+### Keep the layout right after hotplugs
+
+KWin stores a layout per set of connected screens (identified by EDID) in `~/.config/kwinoutputconfig.json`, old and wrong ones included. Those come back when the real monitor shows up differently than before:
+
+- the monitor was off when you logged in;
+- you toggled FreeSync/VRR in the monitor's menu, which changes its EDID, so KWin sees a "new" monitor;
+- the monitor drops out for a moment when it wakes up.
+
+The result can be the virtual display as primary screen, or the real monitor on the right: an empty desktop on the monitor and in the stream.
+
+`ghost-layout watch` checks the layout at login and after every DRM event from udev, and changes only what differs:
+
+| Screen | Kept at |
+|---|---|
+| Real monitor | primary, position `0,0`, `REAL_SCALE` |
+| Virtual display, no session | not mirrored, `VIRTUAL_MODE`, `VIRTUAL_SCALE`, right of the real monitor |
+| Virtual display, during a session | mirrors the real monitor, mode left alone; also turned on when the monitor comes on mid-session |
+| Virtual display, real monitor off | `VIRTUAL_MODE` and `VIRTUAL_SCALE` outside a session, left alone during one |
+
+Run it as a user service:
+
+```bash
+install -Dm644 extras/ghost-layout.service ~/.config/systemd/user/ghost-layout.service
+systemctl --user daemon-reload
+systemctl --user enable --now ghost-layout.service
+```
+
+It does not undo changes you make on purpose: changing a position or mode in System Settings or with `kscreen-doctor` causes no udev event. It does reapply its layout at the next hotplug, so stop it first if you want a different layout: `systemctl --user stop ghost-layout`. To check once by hand: `ghost-layout check`.
+
+### Good to know
+
+- **Use the same scale on both screens.** KWin gives Xwayland one scale, the largest of all screens (`[Xwayland] Scale` in `~/.config/kwinrc`). With the virtual display at 1.7 and the monitor at 1.25, X11 and Proton games saw the 4K monitor as 5222x2938 and ran much slower.
+- **Steam Link picks the screen by position.** Steam Link streams the desktop and Big Picture through the screen-cast portal, and the saved permission points at the screen at position `0x0`. Keep the real monitor at `0,0` (`ghost-layout watch` does), or Steam Link streams the empty screen. Games are captured by window and are not affected.
+- **Start Steam from autostart, not from a terminal.** Started from a terminal, Steam has no app identity and the portal asks for screen-sharing permission again, a dialog you cannot answer from the couch.
+- **A lock screen blocks capture.** An active Wayland lock screen gives a black stream. Turn off automatic locking and locking after resume.
+- **KWallet dialogs show up in the stream.** With autologin the wallet stays locked. Any app that asks for a secret, such as a CLI tool using libsecret, opens a *KDE Wallet Service* dialog on the real monitor, and so in the stream. Unlock the wallet once when you are at the PC; it stays open until you log out.
 
 ## What If You Plug A Real Monitor Into The Virtual Port?
 

@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# ghost-layout: keeps a KDE Plasma (Wayland) desktop usable next to the virtual
+# display that setup_virtual_display.sh forces on.
+#
+# The virtual display is an extra screen beside your real monitor. Sunshine
+# streams that screen, but everything opens on the primary screen (the real
+# monitor), so with the monitor on a client sees an empty desktop. ghost-layout
+# lets the virtual display mirror the real monitor for the length of a Sunshine
+# session, and keeps the layout right after display hotplugs.
+#
+# Usage:
+#   ghost-layout [--dry-run] mirror-on [MODE [SCALE]]
+#       Sunshine prep-cmd "do": the virtual display mirrors the real monitor.
+#       MODE (e.g. 1920x1080@60) streams at a lower resolution while the real
+#       monitor keeps its own; SCALE defaults to 1. Needs VIRTUAL_MODE set.
+#   ghost-layout [--dry-run] mirror-off
+#       Sunshine prep-cmd "undo": the virtual display is a separate screen again.
+#   ghost-layout [--dry-run] check
+#       Check the layout once and fix what differs.
+#   ghost-layout watch
+#       Check at login and after every display hotplug (systemd user service).
+#
+# --dry-run prints the kscreen-doctor arguments instead of applying them.
+# mirror-on and mirror-off always exit 0: a failing prep-cmd stops Sunshine
+# from starting the app, which is worse than a missing mirror.
+#
+# Settings: ${XDG_CONFIG_HOME:-~/.config}/sunshine-ghost-monitor/ghost-layout.conf
+# (see ghost-layout.conf.example). Log: journalctl --user -t ghost-layout
+#
+# For tests: GHOST_LAYOUT_JSON=<file> reads the layout from that file (output
+# of `kscreen-doctor -j`) and implies --dry-run; GHOST_LAYOUT_REAL_STATUS sets
+# the sysfs status of the real monitor (connected/disconnected).
+
+set -u
+
+conf="${GHOST_LAYOUT_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/sunshine-ghost-monitor/ghost-layout.conf}"
+REAL="" VIRTUAL="" VIRTUAL_MODE="" VIRTUAL_SCALE="" REAL_SCALE=""
+# shellcheck source=/dev/null
+[[ -f "$conf" ]] && . "$conf"
+# Default: the connector setup_virtual_display.sh forces on (video=<port>:e).
+[[ -n "$VIRTUAL" ]] || VIRTUAL=$(grep -oP '(?<=video=)[^ :]+(?=:e)' /proc/cmdline 2>/dev/null | head -1)
+
+marker="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ghost-layout.mirroring"
+dry_run=0
+[[ -n "${GHOST_LAYOUT_JSON:-}" ]] && dry_run=1
+
+log() {
+  [[ $dry_run -eq 1 ]] || logger -t ghost-layout -- "$*" 2>/dev/null
+  [[ -t 1 || $dry_run -eq 1 ]] && echo "$*"
+  return 0
+}
+
+layout_json() {
+  if [[ -n "${GHOST_LAYOUT_JSON:-}" ]]; then cat "$GHOST_LAYOUT_JSON"; else kscreen-doctor -j 2>/dev/null; fi
+}
+
+real_status() {
+  if [[ -n "${GHOST_LAYOUT_REAL_STATUS:-}" ]]; then echo "$GHOST_LAYOUT_REAL_STATUS"; return; fi
+  local f
+  f=$(ls /sys/class/drm/card*-"$REAL"/status 2>/dev/null | head -1)
+  [[ -n "$f" ]] && cat "$f" 2>/dev/null
+}
+
+session_active() { [[ -e "$marker" ]] && echo 1; }
+
+# Prints the kscreen-doctor arguments that are needed (empty: layout is right),
+# or "wait" when the real monitor is plugged in but KWin does not list it yet.
+# $1: "virtual" only looks at the virtual display, "all" also at the real one.
+# $2: 1 while a Sunshine session runs (the virtual display should mirror).
+fixes() {
+  layout_json | SCOPE="$1" MIRRORING="${2:-}" REAL="$REAL" VIRTUAL="$VIRTUAL" \
+    VIRTUAL_MODE="$VIRTUAL_MODE" VIRTUAL_SCALE="$VIRTUAL_SCALE" REAL_SCALE="$REAL_SCALE" \
+    REAL_STATUS="$(real_status)" python3 -I -c '
+import json, os, sys
+env = os.environ
+try:
+    layout = json.load(sys.stdin)
+except ValueError:
+    print("wait"); sys.exit()
+real_n, virt_n = env["REAL"], env["VIRTUAL"]
+vmode, vscale, rscale = env["VIRTUAL_MODE"], env["VIRTUAL_SCALE"], env["REAL_SCALE"]
+outs = {o["name"]: o for o in layout.get("outputs", []) if o.get("connected") and o.get("enabled")}
+real, virt = outs.get(real_n), outs.get(virt_n)
+
+def size(o):
+    m = {x["id"]: x for x in o.get("modes", [])}.get(o.get("currentModeId"), {})
+    s = m.get("size", {})
+    w, h = s.get("width", 0), s.get("height", 0)
+    if o.get("rotation") in (2, 8):      # rotated 90 or 270 degrees
+        w, h = h, w
+    return w, h, round(m.get("refreshRate", 0))
+
+def scale_differs(o, want):
+    return bool(want) and abs(o.get("scale", 0) - float(want)) > 0.01
+
+def virtual_alone(fix):
+    if virt.get("replicationSource"):
+        fix.append(f"output.{virt_n}.mirror.none")
+    if vmode:
+        w, _, rest = vmode.partition("x")
+        h, _, r = rest.partition("@")
+        cw, ch, cr = size(virt)
+        if (cw, ch) != (int(w), int(h)) or (r and cr != round(float(r))):
+            fix.append(f"output.{virt_n}.mode.{vmode}")
+    if scale_differs(virt, vscale):
+        fix.append(f"output.{virt_n}.scale.{vscale}")
+
+fix = []
+mirroring = env.get("MIRRORING") == "1"
+if real is None:
+    if env.get("REAL_STATUS") == "connected":
+        print("wait"); sys.exit()
+    # Only the virtual display is left; KWin makes it primary by itself.
+    # During a session it keeps whatever mode the session asked for.
+    if virt and not mirroring:
+        virtual_alone(fix)
+else:
+    if env["SCOPE"] == "all":
+        if real.get("priority") != 1:
+            fix.append(f"output.{real_n}.priority.1")
+            if virt:
+                fix.append(f"output.{virt_n}.priority.2")
+        if (real["pos"]["x"], real["pos"]["y"]) != (0, 0):
+            fix.append(f"output.{real_n}.position.0,0")
+        if scale_differs(real, rscale):
+            fix.append(f"output.{real_n}.scale.{rscale}")
+    if virt and mirroring:
+        if virt.get("replicationSource") != real["id"]:
+            fix.append(f"output.{virt_n}.mirror.{real_n}")
+    elif virt:
+        virtual_alone(fix)
+        # Right of the real monitor: x = its width in logical pixels.
+        x = round(size(real)[0] / float(rscale or real.get("scale") or 1))
+        if (virt["pos"]["x"], virt["pos"]["y"]) != (x, 0):
+            fix.append(f"output.{virt_n}.position.{x},0")
+print(" ".join(fix))
+'
+}
+
+apply() {
+  if [[ $dry_run -eq 1 ]]; then echo "would run: kscreen-doctor $*"; return 0; fi
+  # Word splitting is intended: every argument is one kscreen-doctor setting.
+  kscreen-doctor "$@" >/dev/null 2>&1
+}
+
+# Check and fix until the layout is right. Checks again after every change,
+# because KWin may still apply its own saved layout right after a hotplug.
+converge() {
+  local reason="$1" fix="" changed=0 i
+  for i in $(seq 1 20); do
+    fix=$(fixes all "$(session_active)")
+    if [[ "$fix" == wait ]]; then
+      [[ $dry_run -eq 1 ]] && { log "$reason: $REAL is plugged in but KWin does not list it yet"; return 0; }
+      sleep 2; continue
+    fi
+    if [[ -z "$fix" ]]; then
+      if [[ $changed -eq 1 ]]; then log "$reason: layout fixed"; else log "$reason: layout is right"; fi
+      return 0
+    fi
+    log "$reason: changing: $fix"
+    # shellcheck disable=SC2086
+    apply $fix
+    [[ $dry_run -eq 1 ]] && return 0
+    changed=1
+    sleep 2
+  done
+  log "$reason: layout still differs after 20 attempts (${fix:-?})"
+  return 1
+}
+
+require_setup() {
+  local problem=""
+  [[ -n "$REAL" ]] || problem="REAL is not set in $conf"
+  [[ -n "$VIRTUAL" ]] || problem="VIRTUAL is not set in $conf and /proc/cmdline has no video=<port>:e"
+  [[ -n "$REAL" && "$REAL" == "$VIRTUAL" ]] && problem="REAL and VIRTUAL are the same connector ($REAL)"
+  [[ -n "${GHOST_LAYOUT_JSON:-}" ]] || command -v kscreen-doctor >/dev/null || problem="kscreen-doctor not found"
+  command -v python3 >/dev/null || problem="python3 not found"
+  [[ -z "$problem" ]] && return 0
+  log "error: $problem"
+  return 1
+}
+
+if [[ "${1:-}" == --dry-run ]]; then dry_run=1; shift; fi
+cmd="${1:-}"
+
+case "$cmd" in
+  mirror-on)
+    require_setup || exit 0
+    [[ $dry_run -eq 1 ]] || touch "$marker"
+    pre=()
+    if [[ -n "${2:-}" ]]; then
+      if [[ -n "$VIRTUAL_MODE" ]]; then
+        pre=("output.$VIRTUAL.mode.$2" "output.$VIRTUAL.scale.${3:-1}")
+      else
+        log "mirror-on: ignoring mode $2, set VIRTUAL_MODE in $conf so mirror-off can restore it"
+      fi
+    fi
+    fix=$(fixes virtual 1)
+    [[ "$fix" == wait ]] && fix=""
+    # shellcheck disable=SC2086
+    [[ ${#pre[@]} -gt 0 || -n "$fix" ]] && apply "${pre[@]}" $fix
+    if [[ "$fix" == *mirror* ]]; then log "mirror-on${2:+ $2}: $VIRTUAL mirrors $REAL"
+    else log "mirror-on${2:+ $2}: nothing to mirror ($REAL is off or already mirrored)"; fi
+    exit 0
+    ;;
+  mirror-off)
+    require_setup || exit 0
+    [[ $dry_run -eq 1 ]] || rm -f "$marker"
+    fix=$(fixes virtual)
+    [[ "$fix" == wait ]] && fix=""
+    # shellcheck disable=SC2086
+    [[ -n "$fix" ]] && apply $fix
+    log "mirror-off: $VIRTUAL is a separate screen again${fix:+ ($fix)}"
+    exit 0
+    ;;
+  check)
+    require_setup || exit 1
+    converge "check (${REAL} $(real_status))"
+    exit
+    ;;
+  watch)
+    require_setup || exit 1
+    command -v udevadm >/dev/null || { log "error: udevadm not found"; exit 1; }
+    sleep 5   # let KWin and Plasma finish starting
+    converge "login (${REAL} $(real_status))"
+    # Every DRM event (monitor on/off, reconnect, new EDID): wait until it has
+    # been quiet for 3 s (they come in bursts), then check.
+    udevadm monitor --udev --subsystem-match=drm 2>/dev/null | while read -r line; do
+      [[ "$line" == UDEV*change* ]] || continue
+      while read -r -t 3 _; do :; done
+      converge "display event (${REAL} $(real_status))"
+    done
+    log "error: udevadm monitor stopped"
+    exit 1
+    ;;
+  *)
+    sed -n '/^# Usage:/,/^# --dry-run/p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+    ;;
+esac
