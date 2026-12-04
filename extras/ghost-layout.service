@@ -1,0 +1,16 @@
+# systemd user service for `ghost-layout watch`. Install:
+#   cp ghost-layout.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ghost-layout.service
+[Unit]
+Description=Keep the display layout right next to the Sunshine virtual display
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/ghost-layout watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
